@@ -109,11 +109,20 @@ spec:
             limits: { cpu: 200m, memory: 256Mi }
 
         core:
+          # Stable internal secrets (see docs/5g-4g-core-lab/README.md, "Known issue:
+          # Harbor chart renders new random secrets"). Without these, every render of
+          # the chart produces new random values, so ArgoCD keeps rolling out core,
+          # jobservice and registry. The Secrets are created by hand in the cluster
+          # (never in Git); key names are the ones the chart expects.
+          existingSecret: harbor-core-internal      # key: secret
+          existingXsrfSecret: harbor-core-xsrf      # key: CSRF_KEY (chart default key name)
+          secretName: harbor-core-token-tls         # type kubernetes.io/tls: tls.crt, tls.key
           resources:
             requests: { cpu: 50m, memory: 256Mi }
             limits: { cpu: 500m, memory: 512Mi }
 
         jobservice:
+          existingSecret: harbor-jobservice-secret  # key: JOBSERVICE_SECRET (chart default key name)
           nodeSelector:
             kubernetes.io/hostname: cloudlab-1
           resources:
@@ -121,6 +130,9 @@ spec:
             limits: { cpu: 500m, memory: 512Mi }
 
         registry:
+          existingSecret: harbor-registry-http-secret   # key: REGISTRY_HTTP_SECRET (chart default key name)
+          credentials:
+            existingSecret: harbor-registry-credentials # keys: REGISTRY_PASSWD, REGISTRY_HTPASSWD
           nodeSelector:
             kubernetes.io/hostname: cloudlab-1
           resources:
@@ -184,6 +196,11 @@ spec:
         factor: 2
         maxDuration: 5m
 
+# Note (2026-11-28): six more Secrets are created by hand to make the chart render
+# deterministic: harbor-core-internal, harbor-core-xsrf, harbor-core-token-tls,
+# harbor-jobservice-secret, harbor-registry-http-secret, harbor-registry-credentials
+# (details and key names in docs/5g-4g-core-lab/README.md). They are not in the repo either.
+#
 # Nota: los Secrets (harbor-tls, harbor-admin-secret, harbor-core-secret-key) NO van
 # en este Application ni en el repo — se crean a mano en el cluster con los comandos
 # que imprime harbor_generate_ca.sh, antes de que ArgoCD sincronice esto por primera vez.

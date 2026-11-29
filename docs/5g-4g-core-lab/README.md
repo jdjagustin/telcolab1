@@ -65,6 +65,28 @@ Observed 2026-11-25 on both nodes (Ubuntu 26.04.1; kernel 7.0.0-44 confirmed on 
 - **Trade-off.** `Unconfined` removes AppArmor confinement for that one container only; namespaces, cgroups and capabilities still apply. It is deliberately not used on workloads in a compliance-sensitive zone.
 - **Caveats.** The annotation is deprecated since Kubernetes 1.30 (it works on the control-plane node's kubelet, v1.33.6; whether the worker's newer kubelet still honors it is untested here, and the Harbor database is pinned to the control-plane node). Remove it once a node-level fix (extending the profile to allow signals to the stacked label) or an upstream patch lands. Other pods may be affected: `DENIED` events so far only name `mongo` (probe processes) and `postgres`.
 
+## Known issue: Harbor chart renders new random secrets
+
+Observed 2026-11-28 (Harbor chart 1.19.2, ArgoCD `prune` + `selfHeal`):
+
+- **Symptom.** `core`, `jobservice` and `registry` got new ReplicaSets and pods roughly every day (11 revisions of `core` in about 20 days; the last one at 14:30 CST on 2026-11-28), with no commit in this repo and no manual change. `portal`, `nginx`, `trivy`, `database` and `redis` were not affected, and the Application stayed `Synced` and `Healthy`.
+- **Cause.** The chart generates random values when they are not given: the `core` internal secret, the CSRF key, the token-signing certificate and key, the `jobservice` secret, the `registry` HTTP secret and the htpasswd line (the chart itself notes that Helm's `htpasswd` adds a salt, so the line differs on each render). Those values feed the `checksum/*` annotations of the pod templates, so any new render changes the pods. Reproduced offline: rendering the chart twice with the same values (`helm template`) gave different `checksum/secret*` annotations on exactly those three Deployments, while the ConfigMap checksums were identical. This is reported upstream: [goharbor/harbor-helm#2263](https://github.com/goharbor/harbor-helm/issues/2263). Why the rollouts happened about once a day was not determined.
+- **Change in this repo.** `argocd/apps/harbor-app.yaml` now points those values at Secrets that exist in the cluster, using options present in the 1.19.2 chart (`core.existingSecret`, `core.existingXsrfSecret`, `core.secretName`, `jobservice.existingSecret`, `registry.existingSecret`, `registry.credentials.existingSecret`). With those options set, two renders gave identical `checksum/` annotations (only that line was compared; the rest of the rendered output was not diffed).
+- **Secrets created by hand (not in Git).** In the `harbor` namespace:
+
+  | Secret | Keys | Used by |
+  | --- | --- | --- |
+  | `harbor-core-internal` | `secret` | `core.existingSecret` |
+  | `harbor-core-xsrf` | `CSRF_KEY` | `core.existingXsrfSecret` |
+  | `harbor-core-token-tls` (type `kubernetes.io/tls`) | `tls.crt`, `tls.key` | `core.secretName` |
+  | `harbor-jobservice-secret` | `JOBSERVICE_SECRET` | `jobservice.existingSecret` |
+  | `harbor-registry-http-secret` | `REGISTRY_HTTP_SECRET` | `registry.existingSecret` |
+  | `harbor-registry-credentials` | `REGISTRY_PASSWD`, `REGISTRY_HTPASSWD` | `registry.credentials.existingSecret` |
+
+  The first values were copied from the Secrets the chart had generated on 2026-11-28, so tokens and credentials already in use stay valid. On a rebuilt cluster, create them with new values before ArgoCD syncs Harbor (the chart's `values.yaml` documents the expected lengths and key names).
+- **To verify after merge.** One last rollout of the three Deployments is expected when ArgoCD applies this change. After that, `kubectl -n harbor get rs` should stop showing new ReplicaSets for them; a Harbor login and an image push/pull should still work (that the stored htpasswd line matches `REGISTRY_PASSWD` was assumed, not checked).
+- **Caveats.** These Secrets live only in the cluster, so a rebuild needs them recreated. No rotation procedure is defined yet, and the expiry date of the token certificate was not checked.
+
 ## Related projects
 
 - [`networkpolicy-microsegmentation`](../networkpolicy-microsegmentation) — the default-deny `NetworkPolicy` design built on top of this platform.
@@ -79,5 +101,6 @@ Observed 2026-11-25 on both nodes (Ubuntu 26.04.1; kernel 7.0.0-44 confirmed on 
 - [ArgoCD](https://argo-cd.readthedocs.io/) — GitOps continuous delivery.
 - [UERANSIM](https://github.com/aligungr/UERANSIM) — open-source 5G UE/RAN simulator.
 - [Harbor](https://goharbor.io/) — self-hosted container registry.
-- [Kubernetes AppArmor](https://kubernetes.io/docs/tutorials/security/apparmor/) and [gosu](https://github.com/tianon/gosu) — background for the known issue above.
+- [Kubernetes AppArmor](https://kubernetes.io/docs/tutorials/security/apparmor/) and [gosu](https://github.com/tianon/gosu) — background for the AppArmor known issue above.
+- [Harbor Helm chart](https://github.com/goharbor/harbor-helm) and its [issue #2263](https://github.com/goharbor/harbor-helm/issues/2263) — background for the stable-secrets change.
 - [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts) and [Loki](https://grafana.com/oss/loki/) — observability.
