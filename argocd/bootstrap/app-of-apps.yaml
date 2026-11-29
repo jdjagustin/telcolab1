@@ -1,0 +1,45 @@
+# app-of-apps.yaml - root Application, stage 1.
+#
+# Tracks the directory argocd/apps/ (lab-harbor, kube-prometheus-stack, loki-stack).
+# Once this object exists in the cluster, merging a change to one of those files
+# updates the live Application without a manual `kubectl apply`.
+#
+# This file is the ONE thing that is still applied by hand, once (nothing can
+# bootstrap the root from Git):
+#
+#   kubectl diff  -f argocd/bootstrap/app-of-apps.yaml   # read-only
+#   kubectl apply -f argocd/bootstrap/app-of-apps.yaml
+#
+# Not covered by this stage: argo/applications/ (lab-open5gs, lab-srs-lte) and any
+# Application whose definition is not in this repo. See docs/5g-4g-core-lab/README.md,
+# "How ArgoCD Applications are updated".
+#
+# Deliberately NOT here:
+#   - prune: removing a file from argocd/apps/ must not delete the live Application.
+#     lab-harbor carries the resources-finalizer, so deleting that Application would
+#     also delete the Harbor workloads it manages.
+#   - a finalizer on the root: deleting the root must not cascade to its children.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: app-of-apps
+  namespace: argocd
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/jdjagustin/telcolab1.git
+    targetRevision: main
+    path: argocd/apps
+    directory:
+      recurse: false
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true

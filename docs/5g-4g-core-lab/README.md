@@ -54,7 +54,7 @@ This is a working lab, not a finished product, and it's documented that way:
 
 ## How ArgoCD Applications are updated
 
-Checked for `lab-harbor` on 2026-11-28: merging a change to its file (`argocd/apps/harbor-app.yaml`) does **not** change the `Application` object in the cluster. Its `syncPolicy.automated` (`prune` + `selfHeal`) only reconciles what the `Application` manages (the Helm chart's resources); nothing watches the `Application` definition itself, and there is no app-of-apps. The live object carried a `kubectl.kubernetes.io/last-applied-configuration` annotation, i.e. it was applied by hand. The same gap was already noted in the lab notes on 2026-08-11. It was not checked for the other Applications (`argocd/apps/` and `argo/applications/`).
+Checked for `lab-harbor` on 2026-11-28: merging a change to its file (`argocd/apps/harbor-app.yaml`) does **not** change the `Application` object in the cluster. Its `syncPolicy.automated` (`prune` + `selfHeal`) only reconciles what the `Application` manages (the Helm chart's resources); nothing watches the `Application` definition itself, and there was no app-of-apps at that date. The live object carried a `kubectl.kubernetes.io/last-applied-configuration` annotation, i.e. it was applied by hand. The same gap was already noted in the lab notes on 2026-08-11. It was not checked for the other Applications (`argocd/apps/` and `argo/applications/`).
 
 Evidence: after the pull requests that added `database.podAnnotations` (the AppArmor annotation, see below) and the Harbor secrets (see below) were merged, the live `lab-harbor` spec still lacked those values; `kubectl diff -f argocd/apps/harbor-app.yaml` showed exactly those additions and nothing else.
 
@@ -67,7 +67,14 @@ kubectl apply -f argocd/apps/harbor-app.yaml  # updates the Application object; 
 
 Changes inside a chart that an `Application` already tracks (for example `charts/open5gs`, `charts/srs-lte`) are picked up by ArgoCD after the merge without that step; the MongoDB and `srs-lte` replica fixes were. A pointer from an `Application` to a chart in this repo is itself part of the `Application` file, so changing it needs the manual apply.
 
-An app-of-apps (one `Application` that tracks the `Application` files) would remove the manual step; it is not implemented.
+### App-of-apps, stage 1
+
+`argocd/bootstrap/app-of-apps.yaml` defines a root `Application`, `app-of-apps`, that tracks the directory `argocd/apps/` (`lab-harbor`, `kube-prometheus-stack`, `loki-stack`). Once the root exists in the cluster, merging a change to one of those files updates the live `Application` without the manual `kubectl apply` above. This is the pattern described in the ArgoCD [Cluster Bootstrapping](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/) page.
+
+- **Status:** this change only adds the definition. Until the root is applied by hand, nothing above changes. Apply it once: `kubectl diff -f argocd/bootstrap/app-of-apps.yaml`, then `kubectl apply -f argocd/bootstrap/app-of-apps.yaml`. Nothing can bootstrap the root from Git.
+- **Before it was written**, the five `Application` files in this repo were compared with the live objects (`kubectl diff`, 2026-11-28). `lab-harbor`, `loki-stack`, `lab-open5gs` and `lab-srs-lte` showed no differences. `kube-prometheus-stack` differed in its Grafana admin settings and was applied by hand the same day, so the first sync of the root should find nothing to change in `argocd/apps/`. That comparison does not replace reading the root's first sync.
+- **`prune: false`, `selfHeal: true`.** Removing a file from `argocd/apps/` does not delete the live `Application`. `lab-harbor` carries the `resources-finalizer.argocd.argoproj.io` finalizer, so deleting that `Application` would also delete the Harbor workloads it manages. The root has no finalizer, so deleting it does not cascade to the children. With `selfHeal`, a change made by hand to a child is reverted to what Git says.
+- **Not covered yet:** `argo/applications/` (`lab-open5gs`, `lab-srs-lte`, project `telcolab1`) and `cnf-dummy` and `guestbook` (no definition found in this repo). They are still applied by hand.
 
 ## Known issue: default AppArmor profile blocks signals inside a container
 
@@ -116,6 +123,7 @@ Observed 2026-11-28 (Harbor chart 1.19.2, ArgoCD `prune` + `selfHeal`):
 - [k3s](https://k3s.io/) — lightweight Kubernetes distribution.
 - [Calico](https://www.tigera.io/project-calico/) — CNI and network policy enforcement.
 - [ArgoCD](https://argo-cd.readthedocs.io/) — GitOps continuous delivery.
+- [ArgoCD Cluster Bootstrapping](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/) — the app-of-apps pattern.
 - [UERANSIM](https://github.com/aligungr/UERANSIM) — open-source 5G UE/RAN simulator.
 - [Harbor](https://goharbor.io/) — self-hosted container registry.
 - [Kubernetes AppArmor](https://kubernetes.io/docs/tutorials/security/apparmor/) and [gosu](https://github.com/tianon/gosu) — background for the AppArmor known issue above.
