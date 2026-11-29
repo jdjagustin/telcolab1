@@ -22,8 +22,11 @@
 # kickoff. No afecta el deploy de Harbor, pero ya que estás mirando `kubectl get nodes`
 # lo dejo anotado.
 #
-# Sigue el flujo que ya usas: este archivo va a la rama `dev`, PR, review, merge.
-# No lo apliques con `kubectl apply` directo a mano — que pase por ArgoCD como el resto.
+# Flow: branch, PR, review, merge to main. Merging does NOT update the live Application
+# object (nothing watches this file): after the merge, review with
+# `kubectl diff -f argocd/apps/harbor-app.yaml` and apply with
+# `kubectl apply -f argocd/apps/harbor-app.yaml`. See docs/5g-4g-core-lab/README.md,
+# "How ArgoCD Applications are updated".
 
 apiVersion: argoproj.io/v1alpha1
 kind: Application

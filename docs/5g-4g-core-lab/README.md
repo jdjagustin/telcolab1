@@ -8,7 +8,7 @@ This README documents the platform itself. The security work built on top of it 
 
 - **Core network:** [Open5GS](https://github.com/open5gs/open5gs), deployed with the full set of 5G Core Network Functions plus the 4G EPC Network Functions needed for interworking — not a minimal/demo subset.
 - **Platform:** [k3s](https://k3s.io/) across 2 bare-metal nodes (a repurposed desktop as control-plane, a repurposed laptop as worker), [Calico](https://www.tigera.io/project-calico/) as CNI.
-- **Delivery:** [ArgoCD](https://argo-cd.readthedocs.io/) — every workload on the cluster is declared in Git and continuously reconciled, not applied by hand.
+- **Delivery:** [ArgoCD](https://argo-cd.readthedocs.io/) — the workloads of each ArgoCD `Application` are declared in Git and continuously reconciled. The `Application` objects themselves are applied by hand: see [How ArgoCD Applications are updated](#how-argocd-applications-are-updated).
 - **Registry:** [Harbor](https://goharbor.io/), self-hosted, instead of depending on a public registry.
 - **Observability:** `kube-prometheus-stack` (Prometheus + Grafana) and Loki for logs.
 - **RAN simulation:** [UERANSIM](https://github.com/aligungr/UERANSIM) for the 5G radio/UE side, exercising real registration, authentication and user-plane traffic against the core.
@@ -52,6 +52,23 @@ This is a working lab, not a finished product, and it's documented that way:
 - The two nodes run different k3s versions and have different CPU capabilities (one lacks a newer CPU instruction set that some container images require) — worked around today by being deliberate about which workloads land on which node, with version homogenization as known follow-up work.
 - MongoDB runs `mongod` directly as uid/gid 999 (the image's `mongodb` user) rather than through the image's default `gosu`-based entrypoint. Around a node update in late 2026-10 (which updated package changed the behavior is not confirmed), `gosu` hung before exec'ing `mongod` (`setpriv` from the same image worked); the cause is the AppArmor behavior described in [Known issue](#known-issue-default-apparmor-profile-blocks-signals-inside-a-container) below. That left the pod `Running` with nothing listening on 27017 and every NF that needs subscriber data failing. The Deployment has no readiness/liveness probes yet, so that state was invisible to Kubernetes; adding a TCP probe on 27017 is known follow-up work.
 
+## How ArgoCD Applications are updated
+
+Checked for `lab-harbor` on 2026-11-28: merging a change to its file (`argocd/apps/harbor-app.yaml`) does **not** change the `Application` object in the cluster. Its `syncPolicy.automated` (`prune` + `selfHeal`) only reconciles what the `Application` manages (the Helm chart's resources); nothing watches the `Application` definition itself, and there is no app-of-apps. The live object carried a `kubectl.kubernetes.io/last-applied-configuration` annotation, i.e. it was applied by hand. The same gap was already noted in the lab notes on 2026-08-11. It was not checked for the other Applications (`argocd/apps/` and `argo/applications/`).
+
+Evidence: after the pull requests that added `database.podAnnotations` (the AppArmor annotation, see below) and the Harbor secrets (see below) were merged, the live `lab-harbor` spec still lacked those values; `kubectl diff -f argocd/apps/harbor-app.yaml` showed exactly those additions and nothing else.
+
+After merging a change to an `Application` file, apply it by hand:
+
+```bash
+kubectl diff -f argocd/apps/harbor-app.yaml   # read-only: shows live vs. file
+kubectl apply -f argocd/apps/harbor-app.yaml  # updates the Application object; ArgoCD then syncs
+```
+
+Changes inside a chart that an `Application` already tracks (for example `charts/open5gs`, `charts/srs-lte`) are picked up by ArgoCD after the merge without that step; the MongoDB and `srs-lte` replica fixes were. A pointer from an `Application` to a chart in this repo is itself part of the `Application` file, so changing it needs the manual apply.
+
+An app-of-apps (one `Application` that tracks the `Application` files) would remove the manual step; it is not implemented.
+
 ## Known issue: default AppArmor profile blocks signals inside a container
 
 Observed 2026-11-25 on both nodes (Ubuntu 26.04.1; kernel 7.0.0-44 confirmed on the control-plane node), after OS updates:
@@ -71,7 +88,7 @@ Observed 2026-11-28 (Harbor chart 1.19.2, ArgoCD `prune` + `selfHeal`):
 
 - **Symptom.** `core`, `jobservice` and `registry` got new ReplicaSets and pods roughly every day (11 revisions of `core` in about 20 days; the last one at 14:30 CST on 2026-11-28), with no commit in this repo and no manual change. `portal`, `nginx`, `trivy`, `database` and `redis` were not affected, and the Application stayed `Synced` and `Healthy`.
 - **Cause.** The chart generates random values when they are not given: the `core` internal secret, the CSRF key, the token-signing certificate and key, the `jobservice` secret, the `registry` HTTP secret and the htpasswd line (the chart itself notes that Helm's `htpasswd` adds a salt, so the line differs on each render). Those values feed the `checksum/*` annotations of the pod templates, so any new render changes the pods. Reproduced offline: rendering the chart twice with the same values (`helm template`) gave different `checksum/secret*` annotations on exactly those three Deployments, while the ConfigMap checksums were identical. This is reported upstream: [goharbor/harbor-helm#2263](https://github.com/goharbor/harbor-helm/issues/2263). Why the rollouts happened about once a day was not determined.
-- **Change in this repo.** `argocd/apps/harbor-app.yaml` now points those values at Secrets that exist in the cluster, using options present in the 1.19.2 chart (`core.existingSecret`, `core.existingXsrfSecret`, `core.secretName`, `jobservice.existingSecret`, `registry.existingSecret`, `registry.credentials.existingSecret`). With those options set, two renders gave identical `checksum/` annotations (only that line was compared; the rest of the rendered output was not diffed).
+- **Change in this repo.** `argocd/apps/harbor-app.yaml` now points those values at Secrets that exist in the cluster, using options present in the 1.19.2 chart (`core.existingSecret`, `core.existingXsrfSecret`, `core.secretName`, `jobservice.existingSecret`, `registry.existingSecret`, `registry.credentials.existingSecret`). With those options set and the live values, two complete renders (`helm template`) were identical (0 differing lines, 2026-11-28). The change reached the cluster only after `kubectl apply -f argocd/apps/harbor-app.yaml` (see [How ArgoCD Applications are updated](#how-argocd-applications-are-updated)).
 - **Secrets created by hand (not in Git).** In the `harbor` namespace:
 
   | Secret | Keys | Used by |
@@ -84,7 +101,7 @@ Observed 2026-11-28 (Harbor chart 1.19.2, ArgoCD `prune` + `selfHeal`):
   | `harbor-registry-credentials` | `REGISTRY_PASSWD`, `REGISTRY_HTPASSWD` | `registry.credentials.existingSecret` |
 
   The first values were copied from the Secrets the chart had generated on 2026-11-28, so tokens and credentials already in use stay valid. On a rebuilt cluster, create them with new values before ArgoCD syncs Harbor (the chart's `values.yaml` documents the expected lengths and key names).
-- **To verify after merge.** One last rollout of the three Deployments is expected when ArgoCD applies this change. After that, `kubectl -n harbor get rs` should stop showing new ReplicaSets for them; a Harbor login and an image push/pull should still work (that the stored htpasswd line matches `REGISTRY_PASSWD` was assumed, not checked).
+- **Result so far.** Applied on 2026-11-28. That sync produced exactly one new ReplicaSet each for `core`, `jobservice` and `registry`; the new pods were `Running` with 0 restarts and the `database` pod was not restarted. Still to confirm: that `kubectl -n harbor get rs` shows no further new ReplicaSets over the following days, and that a Harbor login and an image push/pull work (that the stored htpasswd line matches `REGISTRY_PASSWD` was assumed, not checked).
 - **Caveats.** These Secrets live only in the cluster, so a rebuild needs them recreated. No rotation procedure is defined yet, and the expiry date of the token certificate was not checked.
 
 ## Related projects
