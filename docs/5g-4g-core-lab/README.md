@@ -8,7 +8,7 @@ This README documents the platform itself. The security work built on top of it 
 
 - **Core network:** [Open5GS](https://github.com/open5gs/open5gs), deployed with the full set of 5G Core Network Functions plus the 4G EPC Network Functions needed for interworking — not a minimal/demo subset.
 - **Platform:** [k3s](https://k3s.io/) across 2 bare-metal nodes (a repurposed desktop as control-plane, a repurposed laptop as worker), [Calico](https://www.tigera.io/project-calico/) as CNI.
-- **Delivery:** [ArgoCD](https://argo-cd.readthedocs.io/) — the workloads of each ArgoCD `Application` are declared in Git and continuously reconciled. The `Application` objects themselves are applied by hand: see [How ArgoCD Applications are updated](#how-argocd-applications-are-updated).
+- **Delivery:** [ArgoCD](https://argo-cd.readthedocs.io/) — the workloads of each ArgoCD `Application` are declared in Git and continuously reconciled. The `Application` objects in `argocd/apps/` are updated from Git by a root `Application` (app-of-apps); the others (`argo/applications/`, `cnf-dummy`, `guestbook`) are still applied by hand: see [How ArgoCD Applications are updated](#how-argocd-applications-are-updated).
 - **Registry:** [Harbor](https://goharbor.io/), self-hosted, instead of depending on a public registry.
 - **Observability:** `kube-prometheus-stack` (Prometheus + Grafana) and Loki for logs.
 - **RAN simulation:** [UERANSIM](https://github.com/aligungr/UERANSIM) for the 5G radio/UE side, exercising real registration, authentication and user-plane traffic against the core.
@@ -58,20 +58,20 @@ Checked for `lab-harbor` on 2026-11-28: merging a change to its file (`argocd/ap
 
 Evidence: after the pull requests that added `database.podAnnotations` (the AppArmor annotation, see below) and the Harbor secrets (see below) were merged, the live `lab-harbor` spec still lacked those values; `kubectl diff -f argocd/apps/harbor-app.yaml` showed exactly those additions and nothing else.
 
-After merging a change to an `Application` file, apply it by hand:
+Until 2026-11-29 every `Application` file needed that manual step. Since the root `Application` below exists, it is only needed for `Application` files the root does not track (`argo/applications/`). After merging a change to one of those, apply it by hand:
 
 ```bash
-kubectl diff -f argocd/apps/harbor-app.yaml   # read-only: shows live vs. file
-kubectl apply -f argocd/apps/harbor-app.yaml  # updates the Application object; ArgoCD then syncs
+kubectl diff -f argo/applications/lab-open5gs.yaml   # read-only: shows live vs. file
+kubectl apply -f argo/applications/lab-open5gs.yaml  # updates the Application object; ArgoCD then syncs
 ```
 
-Changes inside a chart that an `Application` already tracks (for example `charts/open5gs`, `charts/srs-lte`) are picked up by ArgoCD after the merge without that step; the MongoDB and `srs-lte` replica fixes were. A pointer from an `Application` to a chart in this repo is itself part of the `Application` file, so changing it needs the manual apply.
+Changes inside a chart that an `Application` already tracks (for example `charts/open5gs`, `charts/srs-lte`) are picked up by ArgoCD after the merge without that step; the MongoDB and `srs-lte` replica fixes were. A pointer from an `Application` to a chart in this repo is itself part of the `Application` file, so changing it needs the manual apply unless the root tracks that file.
 
 ### App-of-apps, stage 1
 
 `argocd/bootstrap/app-of-apps.yaml` defines a root `Application`, `app-of-apps`, that tracks the directory `argocd/apps/` (`lab-harbor`, `kube-prometheus-stack`, `loki-stack`). Once the root exists in the cluster, merging a change to one of those files updates the live `Application` without the manual `kubectl apply` above. This is the pattern described in the ArgoCD [Cluster Bootstrapping](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/) page.
 
-- **Status:** the root was applied by hand on 2026-11-29 (`kubectl diff`, then `kubectl apply -f argocd/bootstrap/app-of-apps.yaml`; nothing can bootstrap the root from Git). Checked afterwards: `app-of-apps` is `Synced` and `Healthy`, the resources it manages are the three `Application`s of `argocd/apps/` (all `Synced`), and no new Harbor ReplicaSet appeared after its first sync. The Git-to-cluster path is tested with a `managed-by: app-of-apps` label added to those three files: after the merge it should appear on the live `Application`s without a manual apply (`kubectl get applications -L managed-by`). The result is recorded in a follow-up change.
+- **Status:** the root was applied by hand on 2026-11-29 (`kubectl diff`, then `kubectl apply -f argocd/bootstrap/app-of-apps.yaml`; nothing can bootstrap the root from Git). Checked afterwards: `app-of-apps` is `Synced` and `Healthy`, the resources it manages are the three `Application`s of `argocd/apps/` (all `Synced`), and no new Harbor ReplicaSet appeared after its first sync. The Git-to-cluster path was verified the same day: after the pull request that added a `managed-by: app-of-apps` label to those three files was merged, the label appeared on the three live `Application`s within about five minutes, with no manual apply (`kubectl get applications -n argocd -L managed-by`); the other five Applications have no label, as expected.
 - **Before it was written**, the five `Application` files in this repo were compared with the live objects (`kubectl diff`, 2026-11-28). `lab-harbor`, `loki-stack`, `lab-open5gs` and `lab-srs-lte` showed no differences. `kube-prometheus-stack` differed in its Grafana admin settings and was applied by hand the same day, so the first sync of the root should find nothing to change in `argocd/apps/`. That comparison does not replace reading the root's first sync.
 - **`prune: false`, `selfHeal: true`.** Removing a file from `argocd/apps/` does not delete the live `Application`. `lab-harbor` carries the `resources-finalizer.argocd.argoproj.io` finalizer, so deleting that `Application` would also delete the Harbor workloads it manages. The root has no finalizer, so deleting it does not cascade to the children. With `selfHeal`, a change made by hand to a child is reverted to what Git says.
 - **Not covered yet:** `argo/applications/` (`lab-open5gs`, `lab-srs-lte`, project `telcolab1`) and `cnf-dummy` and `guestbook` (no definition found in this repo). They are still applied by hand.
